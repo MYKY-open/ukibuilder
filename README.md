@@ -70,12 +70,15 @@ Edit there; rebuild required.
 
 ## Runtime I/O tuning
 
-`hooks/rootfs_hook` applies `IO_SCHEDULER="adios"` (where the block queue
-advertises it) and `READ_AHEAD_KB=64` to all `/sys/block/*` queues at boot,
-before scanning/mounting images. Tunables live in `hooks/rootfs_hook` (the
-hook cannot source `config.sh` inside initramfs) — edit there, then rebuild.
-Boot-time only: no userspace rule is installed, so hotplugged devices keep
-kernel defaults.
+`hooks/rootfs_hook` applies `IO_SCHEDULER="mq-deadline"` (only where the
+block queue advertises it) and `READ_AHEAD_KB=64` to all `/sys/block/*`
+queues. It runs before the first scan and again on every scan + right before
+the root mount, so a LUKS mapper unlocked from the menu, a drive plugged in
+later, or an inner loop/dm device all get tuned before being mounted.
+Tunables live in `hooks/rootfs_hook` (the hook cannot source `config.sh`
+inside initramfs) — edit there, then rebuild.
+Boot-time only by design: no userspace rule is installed, so the booted
+distro's udev rules own the queues after switch_root.
 
 ## Notes
 

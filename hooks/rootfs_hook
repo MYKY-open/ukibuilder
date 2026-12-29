@@ -13,7 +13,7 @@
 HOST_MOUNT_OPTS="noatime,nodiratime"
 FINAL_MOUNT_OPTS="noatime,nodiratime"
 SCAN_PATH="/images"
-IO_SCHEDULER="adios"
+IO_SCHEDULER="mq-deadline"
 READ_AHEAD_KB=64
 
 # --- FS SUPPORT TABLE (busybox ash - no external config available) ---
@@ -55,10 +55,15 @@ fs_mount() {
 }
 
 # --- RUNTIME I/O TUNING ---
-# Applied to every block queue visible in /sys/block before any mounts.
+# Applied to every block queue visible in /sys/block before any mounts, and
+# re-applied on every scan (so a LUKS mapper created from the menu, or a
+# drive plugged in later, gets the same treatment before it is mounted).
+# Only set when the queue advertises the scheduler; never forced.
 # SYS_BLOCK_DIR is an override for testing only.
+# Arg 1 = "quiet" suppresses the summary line.
 apply_io_tuning() {
     local base="${SYS_BLOCK_DIR:-/sys/block}"
+    local quiet="${1:-}"
     local dev sched scheds s ra_file tuned=0
     for dev in "$base"/*; do
         [ -d "$dev" ] || continue
@@ -82,7 +87,8 @@ apply_io_tuning() {
             echo "$READ_AHEAD_KB" > "$ra_file" 2>/dev/null || true
         fi
     done
-    echo "rootfs_hook: I/O tuning: scheduler=$IO_SCHEDULER ($tuned queues), read_ahead=${READ_AHEAD_KB}KB"
+    [ "$quiet" = "quiet" ] || \
+        echo "rootfs_hook: I/O tuning: scheduler=$IO_SCHEDULER ($tuned queues), read_ahead=${READ_AHEAD_KB}KB"
 }
 
 # --- SAFETY NET: RESCUE SHELL ---
@@ -167,6 +173,9 @@ unlock_host() {
 scan_devices() {
     > /tmp/found_images
     > /tmp/scanned_drives
+    # Re-apply I/O tuning before touching anything: covers the LUKS mapper
+    # unlocked from the menu and drives that appeared after initial tuning.
+    apply_io_tuning quiet
     local found=0 dev d_label d_fstype item rel_path
 
     for dev in $(blkid -o device); do
@@ -391,6 +400,10 @@ custom_mount_handler() {
             fi
             ;;
     esac
+
+    # Tune queues that appeared during setup (inner loop / dm-crypt devices)
+    # before the root mount happens.
+    apply_io_tuning quiet
 
     # Determine real fstype of the thing we are about to boot (may differ
     # from host dev type, e.g. inner partition of an .img)
