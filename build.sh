@@ -9,6 +9,8 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+# Always run from the project root: deploy/ and hooks/ paths are relative.
+cd "$SCRIPT_DIR"
 # shellcheck source=config.sh
 source "${SCRIPT_DIR}/config.sh"
 
@@ -21,7 +23,14 @@ done
 
 # --- Kernel detection ---
 KERNEL_IMAGE="/boot/vmlinuz-${KERNEL_PKG}"
-[ -f "$KERNEL_IMAGE" ] || { echo "Error: kernel not found at $KERNEL_IMAGE"; exit 1; }
+if [ ! -f "$KERNEL_IMAGE" ]; then
+    echo "Error: kernel not found at $KERNEL_IMAGE"
+    echo "Available kernels (pass the suffix as the argument):"
+    for k in /boot/vmlinuz-*; do
+        [ -f "$k" ] && echo "  ${k#/boot/vmlinuz-}"
+    done
+    exit 1
+fi
 
 # Exact kernel release (e.g. 6.12.4-cachyos) straight from the image header,
 # so we build initramfs + export modules for precisely this binary.

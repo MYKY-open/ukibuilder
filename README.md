@@ -29,6 +29,19 @@ Deploy:
   `m` toggle exposing host drive at `/mnt/host_device`, `r` rescan, `s` shell.
 - `*.sqfs` entries always boot in snapshot mode (read-only squashfs + tmpfs overlay).
 
+Host drive handling:
+
+- The host drive cannot be unmounted while the image is booted from it (loop
+  backing file / bind mount pin the mount). Unexposed means *not moved into the
+  new root*; it stays mounted as image backing.
+- Snapshot mode mounts the host drive **read-only** (loop attached with `-r`,
+  inner LUKS opened `--readonly`) and puts `/` on a tmpfs overlay
+  (`OVERLAY_SIZE`, default 50% RAM). Persistent mode mounts it read-write.
+- `.img` partition pick: first partition whose filesystem has `/etc` or `/usr`
+  (probed read-only), else first LUKS partition, else first non-swap partition,
+  else whole-device filesystem (superfloppy).
+- Inner LUKS passphrase gets `LUKS_TRIES` (3) attempts, then back to the menu.
+
 ## Making the firmware/bootloader pick up the UKI
 
 **Portable USB stick (recommended for this tool)** — the removable-media
