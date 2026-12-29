@@ -1,0 +1,515 @@
+#!/usr/bin/ash
+
+# ==============================================================================
+# rootfs_hook v2 - "Omni-Scanner"
+# Scans all connected drives for bootable rootfs under /images:
+#   *.img   - disk images (loop-mounted, partition auto-pick, optional inner LUKS)
+#   *.sqfs  - squashfs images (read-only, ALWAYS snapshot mode)
+#   dirs    - plain extracted rootfs trees
+# Filesystem-aware: ext4 btrfs xfs f2fs vfat exfat ntfs3 udf iso9660 squashfs
+# ==============================================================================
+
+# --- CONFIGURATION ---
+HOST_MOUNT_OPTS="noatime,nodiratime"
+FINAL_MOUNT_OPTS="noatime,nodiratime"
+SCAN_PATH="/images"
+IO_SCHEDULER="adios"
+READ_AHEAD_KB=64
+
+# --- FS SUPPORT TABLE (busybox ash - no external config available) ---
+# ro=1 variant strips opts the kernel REJECTS with readonly:
+#   f2fs: FLUSH_MERGE not compatible with readonly (dmesg, fatal)
+#   f2fs: discard on ro/USB is pointless ("device does not support discard")
+#   btrfs: discard=async pointless on ro
+fs_opts() {
+    if [ "$2" = "1" ]; then
+        case "$1" in
+            btrfs)  printf 'noatime,compress=zstd:3,space_cache=v2,ssd\n' ;;
+            f2fs)   printf 'defaults,noatime,inline_xattr,inline_dentry,mode=adaptive,compress_algorithm=zstd:6,compress_cache,compress_extension=*\n' ;;
+            *)      fs_opts "$1" 0 ;;
+        esac
+    else
+        case "$1" in
+            btrfs)  printf 'noatime,compress=zstd:3,space_cache=v2,ssd,discard=async\n' ;;
+            f2fs)   printf 'defaults,noatime,lazytime,discard,flush_merge,inline_xattr,inline_dentry,mode=adaptive,compress_algorithm=zstd:6,compress_cache,compress_extension=*\n' ;;
+            xfs)    printf 'noatime,attr2\n' ;;
+            ntfs3)  printf 'noatime\n' ;;
+            vfat|exfat|udf|iso9660|squashfs) printf 'noatime\n' ;;
+            *)      printf 'noatime,nodiratime\n' ;;
+        esac
+    fi
+}
+
+# fs_mount <src> <mnt> <fstype> [extra_opts] [readonly(1|0)]
+fs_mount() {
+    local src="$1" mnt="$2" fstype="$3" extra="$4" ro="$5"
+    local opts
+    opts=$(fs_opts "$fstype" "$ro")
+    if [ -n "$extra" ]; then opts="${opts},${extra}"; fi
+    if [ "$ro" = "1" ]; then opts="${opts},ro"; fi
+    if [ -n "$fstype" ] && [ "$fstype" != "auto" ]; then
+        mount -t "$fstype" -o "$opts" "$src" "$mnt"
+    else
+        mount -o "$opts" "$src" "$mnt"
+    fi
+}
+
+# --- RUNTIME I/O TUNING ---
+# Applied to every block queue visible in /sys/block before any mounts.
+# SYS_BLOCK_DIR is an override for testing only.
+apply_io_tuning() {
+    local base="${SYS_BLOCK_DIR:-/sys/block}"
+    local dev sched scheds s ra_file tuned=0
+    for dev in "$base"/*; do
+        [ -d "$dev" ] || continue
+        sched="$dev/queue/scheduler"
+        if [ -r "$sched" ]; then
+            scheds=$(cat "$sched" 2>/dev/null)
+            for s in $scheds; do
+                s=${s#\[}
+                s=${s%\]}
+                if [ "$s" = "$IO_SCHEDULER" ]; then
+                    if echo "$IO_SCHEDULER" > "$sched" 2>/dev/null; then
+                        tuned=$((tuned + 1))
+                    fi
+                    break
+                fi
+            done
+        fi
+        ra_file="$dev/queue/read_ahead_kb"
+        [ -e "$ra_file" ] || ra_file="$dev/bdi/read_ahead_kb"
+        if [ -w "$ra_file" ]; then
+            echo "$READ_AHEAD_KB" > "$ra_file" 2>/dev/null || true
+        fi
+    done
+    echo "rootfs_hook: I/O tuning: scheduler=$IO_SCHEDULER ($tuned queues), read_ahead=${READ_AHEAD_KB}KB"
+}
+
+# --- SAFETY NET: RESCUE SHELL ---
+rescue_shell() {
+    echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
+    echo "    CRITICAL ERROR - RESCUE SHELL"
+    echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
+    echo "Message: $1"
+    echo "Type 'reboot' to restart."
+    while true; do sh; done
+}
+
+# --- HELPER: UNLOCK HOST PARTITION ---
+unlock_host() {
+    echo "================================================"
+    echo "           UNLOCK ENCRYPTED STORAGE"
+    echo "================================================"
+
+    local luks_count=0 l_choice target_luks dev mapper_name
+    > /tmp/found_luks
+
+    for dev in $(blkid -o device); do
+        if cryptsetup isLuks "$dev"; then
+            luks_count=$((luks_count + 1))
+            echo "$luks_count|$dev" >> /tmp/found_luks
+            echo "  $luks_count) $dev [Encrypted]"
+        fi
+    done
+
+    if [ "$luks_count" -eq 0 ]; then
+        echo "  No encrypted partitions found."
+        echo "  Press Enter to return."
+        read x
+        return
+    fi
+
+    echo "------------------------------------------------"
+    echo -n "  Select partition to unlock: "
+    read l_choice
+
+    while IFS='|' read -r id dev; do
+        if [ "$id" -eq "$l_choice" ]; then target_luks="$dev"; break; fi
+    done < /tmp/found_luks
+
+    [ -z "$target_luks" ] && return
+
+    mapper_name="decrypted_$(basename "$target_luks")"
+
+    if [ -e "/dev/mapper/$mapper_name" ]; then
+        echo "  Error: Already unlocked as /dev/mapper/$mapper_name"
+        sleep 2
+        return
+    fi
+
+    echo "  Attempting to open $target_luks..."
+
+    # FIX: Force libdevmapper to ignore Udev waiting to prevent hangs
+    export DM_DISABLE_UDEV=1
+
+    if cryptsetup --disable-keyring --allow-discards open "$target_luks" "$mapper_name"; then
+        echo "  -> Success! Volume unlocked."
+        unset DM_DISABLE_UDEV
+
+        # Manual kernel trigger
+        if command -v udevadm >/dev/null; then
+            udevadm settle
+        elif command -v mdev >/dev/null; then
+            mdev -s
+        fi
+
+        echo "  -> Rescanning for images..."
+        sleep 1
+        scan_devices
+    else
+        echo "  -> Failed. Incorrect password?"
+        unset DM_DISABLE_UDEV
+        sleep 2
+    fi
+}
+
+# --- SCANNER ---
+scan_devices() {
+    > /tmp/found_images
+    > /tmp/scanned_drives
+    local found=0 dev d_label d_fstype item rel_path
+
+    for dev in $(blkid -o device); do
+        d_fstype=$(blkid -s TYPE -o value "$dev")
+        # Skip swap / crypto containers (crypto = locked LUKS, swap = pointless)
+        [ "$d_fstype" = "swap" ] && continue
+        [ "$d_fstype" = "crypto_LUKS" ] && continue
+
+        d_label=$(blkid -s LABEL -o value "$dev")
+        [ -z "$d_label" ] && d_label=$(blkid -s PARTLABEL -o value "$dev")
+        [ -z "$d_label" ] && d_label=$(basename "$dev")
+
+        mkdir -p /probe_mnt
+        if fs_mount "$dev" /probe_mnt "$d_fstype" "" 1; then
+            echo "${dev}|${d_label}|${d_fstype}" >> /tmp/scanned_drives
+
+            if [ -d "/probe_mnt${SCAN_PATH}" ]; then
+
+                # 1. SCAN FILES: .img (disk images) + .sqfs (squashfs)
+                for item in "/probe_mnt${SCAN_PATH}"/*; do
+                    [ -f "$item" ] || continue
+                    case "$item" in
+                        *.img|*.IMG)
+                            rel_path="${item#/probe_mnt}"
+                            echo "${dev}|${rel_path}|IMG|${d_label}|${d_fstype}" >> /tmp/found_images
+                            found=$((found + 1))
+                            ;;
+                        *.sqfs|*.SQFS)
+                            rel_path="${item#/probe_mnt}"
+                            echo "${dev}|${rel_path}|SQS|${d_label}|squashfs" >> /tmp/found_images
+                            found=$((found + 1))
+                            ;;
+                    esac
+                done
+
+                # 2. SCAN FOR DIRECTORIES (plain extracted rootfs)
+                for item in "/probe_mnt${SCAN_PATH}"/*; do
+                    if [ -d "$item" ]; then
+                        if [ -d "${item}/bin" ] || [ -d "${item}/etc" ]; then
+                            rel_path="${item#/probe_mnt}"
+                            echo "${dev}|${rel_path}|DIR|${d_label}|${d_fstype}" >> /tmp/found_images
+                            found=$((found + 1))
+                        fi
+                    fi
+                done
+            fi
+            umount /probe_mnt
+        fi
+    done
+    SCAN_COUNT=$found
+}
+
+custom_mount_handler() {
+    use_overlay=0
+    expose_host=0  # Default: OFF (Host drive is unmounted before boot)
+
+    apply_io_tuning
+
+    mkdir -p /probe_mnt
+    mkdir -p /image_mnt
+
+    # --- 1. AUTO-SCAN LOOP (no seq dependency) ---
+    echo "rootfs_hook: Waiting for devices..."
+    retries=0
+    while [ "$retries" -lt 10 ]; do
+        scan_devices
+        if [ "$SCAN_COUNT" -gt 0 ]; then
+            echo "rootfs_hook: Found ${SCAN_COUNT} bootable items!"
+            break
+        fi
+        sleep 1
+        retries=$((retries + 1))
+    done
+
+    # --- 2. MENU LOOP ---
+    while true; do
+        selected_entry=""
+        while [ -z "$selected_entry" ]; do
+            printf "\033c"
+            echo "=========================================================================="
+            echo "                            OMNI-BOOT MENU"
+            echo "=========================================================================="
+
+            # --- DRIVE SUMMARY HEADER ---
+            echo " SCANNED DRIVES:"
+            if [ -f /tmp/scanned_drives ]; then
+                printf "  %-12s %-15s %-10s\n" "DEVICE" "LABEL" "FSTYPE"
+                echo "  -------------------------------------"
+                while IFS='|' read -r s_dev s_label s_fstype; do
+                    s_short_dev=$(basename "$s_dev")
+                    if [ ${#s_label} -gt 15 ]; then s_label="$(echo "$s_label" | cut -c 1-12)..."; fi
+                    printf "  %-12s %-15s %-10s\n" "$s_short_dev" "$s_label" "$s_fstype"
+                done < /tmp/scanned_drives
+            else
+                echo "  (No drives scanned)"
+            fi
+            echo "=========================================================================="
+
+            # --- STATUS DISPLAY ---
+            if [ "$use_overlay" -eq 1 ]; then
+                status_mode="[SNAPSHOT] (Reset on reboot)"
+            else
+                status_mode="[PERSISTENT] (Saves changes)"
+            fi
+
+            if [ "$expose_host" -eq 1 ]; then
+                status_mnt="[MOUNTED] (/mnt/host_device)"
+            else
+                status_mnt="[HIDDEN] (Unmounted)"
+            fi
+
+            echo "  MODE:  $status_mode"
+            echo "  HOST:  $status_mnt"
+            echo "--------------------------------------------------------------------------"
+            printf "  %-3s %-6s %-25s %-8s %-15s\n" "ID" "TYPE" "NAME" "FS" "SOURCE"
+            echo "--------------------------------------------------------------------------"
+
+            if [ "$SCAN_COUNT" -eq 0 ]; then
+                 echo "  (No images found. Unlock drive?)"
+            else
+                i=1
+                while IFS='|' read -r dev path type label fstype; do
+                    name=$(basename "$path")
+                    if [ ${#name} -gt 23 ]; then name="$(echo "$name" | cut -c 1-20)..."; fi
+
+                    case "$dev" in
+                        /dev/mapper/*) source_show="[Crypt] $label" ;;
+                        *)             source_show="$label" ;;
+                    esac
+                    if [ ${#source_show} -gt 15 ]; then source_show="$(echo "$source_show" | cut -c 1-12)..."; fi
+
+                    printf "  %-3s %-6s %-25s %-8s %-15s\n" "$i)" "[$type]" "$name" "$fstype" "$source_show"
+
+                    i=$((i + 1))
+                done < /tmp/found_images
+            fi
+
+            echo "--------------------------------------------------------------------------"
+            echo "  u) Unlock Host Partition (LUKS)"
+            echo "  o) Toggle Snapshot Mode (off = persistent, .sqfs always snapshots)"
+            echo "  m) Toggle Host Mount (/mnt)"
+            echo "  r) Rescan"
+            echo "  s) Shell"
+            echo "=========================================================================="
+            echo -n "  Select option: "
+            read choice
+
+            if [ "$choice" = "s" ]; then echo "Type 'exit' to return."; sh; continue; fi
+            if [ "$choice" = "o" ]; then
+                if [ "$use_overlay" -eq 1 ]; then use_overlay=0; else use_overlay=1; fi
+                continue
+            fi
+            if [ "$choice" = "m" ]; then
+                if [ "$expose_host" -eq 1 ]; then expose_host=0; else expose_host=1; fi
+                continue
+            fi
+            if [ "$choice" = "r" ]; then echo "Rescanning..."; scan_devices; continue; fi
+            if [ "$choice" = "u" ]; then unlock_host; continue; fi
+
+            case "$choice" in ''|*[!0-9]*) continue ;; esac
+
+            j=1
+            while IFS='|' read -r dev path type label fstype; do
+                if [ "$j" -eq "$choice" ]; then
+                    selected_entry="${dev}|${path}|${type}|${fstype}"
+                    break
+                fi
+                j=$((j + 1))
+            done < /tmp/found_images
+        done
+        if [ -n "$selected_entry" ]; then break; fi
+    done
+
+    # --- 3. MOUNT & BOOT ---
+    target_dev=$(echo "$selected_entry" | cut -d'|' -f1)
+    target_path=$(echo "$selected_entry" | cut -d'|' -f2)
+    target_type=$(echo "$selected_entry" | cut -d'|' -f3)
+    target_fs=$(echo "$selected_entry" | cut -d'|' -f4)
+
+    echo "rootfs_hook: Mounting host drive $target_dev ($target_fs)..."
+    if ! fs_mount "$target_dev" /image_mnt "$target_fs" "$HOST_MOUNT_OPTS" 0; then
+        rescue_shell "Failed to mount host drive!"
+    fi
+
+    full_target="/image_mnt${target_path}"
+    target_mount_source=""
+
+    case "$target_type" in
+        DIR)
+            echo "rootfs_hook: Detected DIRECTORY boot mode."
+            target_mount_source="$full_target"
+            ;;
+        SQS)
+            echo "rootfs_hook: Setting up SquashFS image $full_target..."
+            if ! losetup -f --show -r "$full_target" > /tmp/sqfs_loop; then
+                rescue_shell "Failed to attach loop device for squashfs!"
+            fi
+            sqfs_loop=$(cat /tmp/sqfs_loop)
+            if ! fs_mount "$sqfs_loop" /run/os_ro squashfs "" 1; then
+                rescue_shell "Failed to mount squashfs $full_target!"
+            fi
+            target_mount_source="/run/os_ro"
+            # .sqfs is immutable by nature: force snapshot mode
+            use_overlay=1
+            ;;
+        *)
+            echo "rootfs_hook: Setting up loop device for $full_target..."
+            loop_base=$(losetup -f -P --show "${full_target}")
+
+            if [ -b "${loop_base}p2" ]; then target_mount_source="${loop_base}p2"
+            elif [ -b "${loop_base}p1" ]; then target_mount_source="${loop_base}p1"
+            else target_mount_source="${loop_base}"; fi
+
+            if cryptsetup isLuks "${target_mount_source}"; then
+                echo "INNER VOLUME LOCKED. Enter Passphrase for IMAGE:"
+                while true; do
+                    if cryptsetup open --allow-discards "${target_mount_source}" crypt_loop_root; then
+                        target_mount_source="/dev/mapper/crypt_loop_root"
+                        break
+                    else echo "Try again:"; fi
+                done
+            fi
+            ;;
+    esac
+
+    # Determine real fstype of the thing we are about to boot (may differ
+    # from host dev type, e.g. inner partition of an .img)
+    if [ "$target_type" != "SQS" ]; then
+        target_fs=$(blkid -s TYPE -o value "$target_mount_source")
+        [ -z "$target_fs" ] && target_fs="auto"
+    fi
+
+    if [ "$use_overlay" -eq 1 ]; then
+        echo "rootfs_hook: Initializing OverlayFS (snapshot)..."
+        mkdir -p /run/os_ro /run/overlay_cow
+
+        if [ "$target_type" = "DIR" ]; then
+            mount --bind "${target_mount_source}" /run/os_ro
+        elif [ "$target_type" != "SQS" ]; then
+            if ! fs_mount "${target_mount_source}" /run/os_ro "$target_fs" "" 1; then
+                rescue_shell "Failed to (ro) mount root filesystem!"
+            fi
+        fi
+        # SQS case: /run/os_ro already mounted above
+
+        mount -t tmpfs -o size=50%,"$FINAL_MOUNT_OPTS" tmpfs /run/overlay_cow
+        mkdir -p /run/overlay_cow/upper /run/overlay_cow/work
+        mount -t overlay overlay \
+            -o lowerdir=/run/os_ro,upperdir=/run/overlay_cow/upper,workdir=/run/overlay_cow/work \
+            /new_root
+        mkdir -p /new_root/run/initramfs/ro_layer
+        mount --move /run/os_ro /new_root/run/initramfs/ro_layer
+    else
+        echo "rootfs_hook: Mounting Read-Write ($target_fs)..."
+        if [ "$target_type" = "DIR" ]; then
+             mount --bind "${target_mount_source}" /new_root
+             mount -o remount,"$FINAL_MOUNT_OPTS",bind "${target_mount_source}" /new_root
+        else
+             if ! fs_mount "${target_mount_source}" /new_root "$target_fs" "$FINAL_MOUNT_OPTS" 0; then
+                rescue_shell "Failed to mount root filesystem!"
+             fi
+        fi
+    fi
+
+    # =========================================================
+    # --- MODULE & FIRMWARE INJECTION ---
+    # =========================================================
+    addons_source=""
+    if [ -d "/image_mnt/addons" ]; then
+        echo "rootfs_hook: Found addons on Image Drive."
+        addons_source="/image_mnt"
+    else
+        echo "rootfs_hook: Addons not found locally. Hunting..."
+        mkdir -p /run/addons_source
+        boot_dev="$target_dev"
+        for dev in $(blkid -o device); do
+            [ "$dev" = "$boot_dev" ] && continue
+            d_fstype=$(blkid -s TYPE -o value "$dev")
+            [ -z "$d_fstype" ] && continue
+            if fs_mount "$dev" /probe_mnt "$d_fstype" "" 1; then
+                if [ -d "/probe_mnt/addons/modules" ]; then
+                    echo "rootfs_hook: Found addons on $dev!"
+                    mount --move /probe_mnt /run/addons_source
+                    addons_source="/run/addons_source"
+                    break
+                fi
+                umount /probe_mnt
+            fi
+        done
+    fi
+
+    if [ -n "$addons_source" ]; then
+        if [ -d "$addons_source/addons/modules" ]; then
+            echo "rootfs_hook: Injecting Host Kernel Modules..."
+            if [ -d "/new_root/usr/lib/modules" ]; then target_mod="/new_root/usr/lib/modules"
+            elif [ -d "/new_root/lib/modules" ]; then target_mod="/new_root/lib/modules"
+            else mkdir -p "/new_root/usr/lib/modules"; target_mod="/new_root/usr/lib/modules"; fi
+
+            current_kernel=$(uname -r)
+            if [ -d "$addons_source/addons/modules/$current_kernel" ]; then
+                mkdir -p "$target_mod/$current_kernel"
+                mount --bind "$addons_source/addons/modules/$current_kernel" "$target_mod/$current_kernel"
+            else
+                mount --bind "$addons_source/addons/modules" "$target_mod"
+            fi
+        fi
+        if [ -d "$addons_source/addons/firmware" ]; then
+            echo "rootfs_hook: Injecting Host Firmware..."
+            if [ -d "/new_root/usr/lib/firmware" ]; then target_fw="/new_root/usr/lib/firmware"
+            else mkdir -p "/new_root/lib/firmware"; target_fw="/new_root/lib/firmware"; fi
+            mount --bind "$addons_source/addons/firmware" "$target_fw"
+        fi
+    else
+        echo "WARNING: No addons folder found! Hardware drivers may fail."
+        sleep 2
+    fi
+
+    # =========================================================
+    # --- CLEANUP & MOUNT EXPOSURE ---
+    # =========================================================
+    echo "rootfs_hook: finalizing mounts..."
+
+    # 1. HANDLE HOST DRIVE MOUNT (Toggle Logic)
+    if [ "$expose_host" -eq 1 ]; then
+        echo "rootfs_hook: Exposing host drive to /mnt/host_device..."
+        mkdir -p /new_root/mnt/host_device
+        mount --move /image_mnt /new_root/mnt/host_device
+    else
+        echo "rootfs_hook: Unmounting host drive..."
+        umount /image_mnt 2>/dev/null
+    fi
+
+    # 2. Move the Addon Drive (USB Stick)
+    if [ "$addons_source" = "/run/addons_source" ]; then
+        echo "rootfs_hook: Exposing Addon USB..."
+        mkdir -p /new_root/mnt/addon_usb
+        mount --move /run/addons_source /new_root/mnt/addon_usb
+    fi
+
+    unset LD_LIBRARY_PATH LD_PRELOAD LANG
+    echo "rootfs_hook: Booting..."
+}
+
+run_hook() {
+    mount_handler="custom_mount_handler"
+}

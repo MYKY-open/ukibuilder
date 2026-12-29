@@ -1,0 +1,67 @@
+#!/bin/bash
+
+build() {
+    # 1. Include the runtime logic
+    add_runscript
+
+    # 2. Add binaries (Critical Tools)
+    add_binary /usr/bin/losetup
+    add_binary /usr/bin/mount
+    add_binary /usr/bin/umount
+    add_binary /usr/bin/sleep
+    add_binary /usr/bin/findfs
+    add_binary /usr/bin/blkid
+    add_binary /usr/bin/grep
+    add_binary /usr/bin/cut
+    add_binary /usr/bin/ls      # Useful for debug shell
+    add_binary /usr/bin/udevadm
+
+    # FOR ENCRYPTION:
+    add_binary /usr/bin/cryptsetup
+
+    # --------------------------------------------------------
+    # 3. KERNEL MODULES (The Omnivore List)
+    # --------------------------------------------------------
+
+    # Core capabilities
+    add_module "loop"       # Required for .img files
+    add_module "overlay"    # Required for Snapshot Mode
+
+    # --- Universal / Exchange ---
+    add_module "vfat"       # FAT32 (UEFI Boot partitions, standard USBs)
+    add_module "exfat"      # Large SDXC cards, 64GB+ USB sticks
+    add_module "udf"        # Universal Disk Format (often used on cross-platform drives)
+
+    # --- Modern Linux ---
+    add_module "ext4"       # Standard Linux (Debian, Ubuntu, Arch, Android)
+    add_module "btrfs"      # Modern default (Fedora, OpenSUSE, Synology NAS)
+    add_module "xfs"        # Enterprise default (RedHat, CentOS, Rocky)
+    add_module "f2fs"       # Flash-Friendly FS (Android, Raspberry Pi SD cards)
+
+    # --- Windows ---
+    add_module "ntfs3"      # Modern Read/Write NTFS driver (Kernel 5.15+)
+    # Fallback for older kernels (unlikely needed, but safe to add):
+    # add_module "ntfs"
+
+    # --- CD-ROM / Live Media ---
+    add_module "iso9660"    # Standard CD/DVD/ISO filesystem
+    add_module "squashfs"   # Compressed Read-Only FS (Used inside almost all Live ISOs)
+
+    # --- Legacy / Niche ---
+    add_module "hfsplus"    # Mac OS Extended (Journaled) - Good for old Mac backups
+    add_module "jfs"        # IBM JFS (Legacy AIX/Linux)
+
+    # encryption support
+    add_module "dm_crypt"
+    add_module "dm_mod"
+    # Common algorithms (add more if you use exotic ciphers)
+    add_module "aes"
+    add_module "sha256"
+    add_module "xts"
+    add_module "cbc"
+
+}
+
+help() {
+    echo "Installs tools for loop-mounting and unlocking encrypted images."
+}

@@ -1,0 +1,85 @@
+# omni-boot toolchain (uki_builder2 v2)
+
+Portable boot: one UKI boots ANY rootfs found on ANY drive under `/images/`.
+
+## Files
+
+| File                  | What it does |
+|-----------------------|--------------|
+| `config.sh`           | Build config: UKI name, output dir, kernel cmdline |
+| `build.sh`            | Builds `omni-boot.efi` + exports `addons/` (modules+firmware) |
+| `hooks/rootfs_hook`   | initramfs logic: drive scan, LUKS, menu, overlay/fs-aware mount |
+| `install/rootfs_hook` | mkinitcpio install script (binaries + fs kernel modules) |
+| `mkinitcpio-rootfs.conf` | initramfs preset (HW modules + hook list) |
+
+## Usage
+
+```sh
+./build.sh linux-cachyos          # build UKI + addons into deploy/
+```
+
+Deploy:
+1. `deploy/omni-boot.efi` -> EFI partition, boot it from firmware/efibootmgr.
+2. `deploy/addons/` -> root of boot drive (`/addons/modules/<kver>`).
+3. Rootfs images/dirs -> `/images/` on any connected drive.
+
+## Boot menu (in initramfs)
+
+- `u` unlock a LUKS partition, `o` toggle snapshot/persistent,
+  `m` toggle exposing host drive at `/mnt/host_device`, `r` rescan, `s` shell.
+- `*.sqfs` entries always boot in snapshot mode (read-only squashfs + tmpfs overlay).
+
+## Making the firmware/bootloader pick up the UKI
+
+**Portable USB stick (recommended for this tool)** — the removable-media
+fallback path. Firmware boots it on any machine with zero NVRAM entries:
+
+```sh
+# on the stick's ESP:
+sudo cp deploy/omni-boot.efi /EFI/BOOT/BOOTX64.EFI
+```
+
+File MUST be named exactly `BOOTX64.EFI` (FAT is case-insensitive).
+WARNING: doing this on your installed system's ESP shadows its existing
+bootloader — only use `BOOTX64.EFI` on dedicated boot media.
+
+**Installed system ESP:**
+
+```sh
+sudo cp deploy/omni-boot.efi /boot/EFI/Linux/   # systemd-boot auto-scans EFI/Linux/
+```
+
+Or create a firmware entry directly (UKIs are bootable as-is):
+
+```sh
+sudo efibootmgr --create --disk /dev/nvme0n1 --part 1 \
+    --label 'Omni-Boot' --loader '\EFI\Linux\omni-boot.efi'
+```
+
+## Filesystem support
+
+Runtime (hook, fs-aware mount via blkid): ext4, btrfs, xfs, f2fs, vfat, exfat,
+ntfs3, udf, iso9660, squashfs, hfsplus, jfs.
+
+## Kernel cmdline
+
+Tuned in `config.sh` (`KERNEL_CMDLINE`, mykyosinstaller-inspired):
+`nowatchdog tsc=reliable mitigations=off mce=off audit=0 preempt=lazy
+transparent_hugepage=madvise iommu=pt zswap.max_pool_percent=50 ...`
+Edit there; rebuild required.
+
+## Runtime I/O tuning
+
+`hooks/rootfs_hook` applies `IO_SCHEDULER="adios"` (where the block queue
+advertises it) and `READ_AHEAD_KB=64` to all `/sys/block/*` queues at boot,
+before scanning/mounting images. Tunables live in `hooks/rootfs_hook` (the
+hook cannot source `config.sh` inside initramfs) — edit there, then rebuild.
+Boot-time only: no userspace rule is installed, so hotplugged devices keep
+kernel defaults.
+
+## Notes
+
+- `build.sh` injects its hooks via `MKINITCPIO_HOOKS/INSTALL` env vars —
+  no copying into `/etc/initcpio` anymore. (`-D`/`--hookdir` REPLACES
+  mkinitcpio's search paths and breaks stock hooks — do not use.)
+- Rule: never `((x++))` under `set -e` (dvdtest lesson) — all counters use `$((x + 1))`.
