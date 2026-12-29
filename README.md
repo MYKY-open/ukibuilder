@@ -99,3 +99,7 @@ distro's udev rules own the queues after switch_root.
   no copying into `/etc/initcpio` anymore. (`-D`/`--hookdir` REPLACES
   mkinitcpio's search paths and breaks stock hooks — do not use.)
 - Rule: never `((x++))` under `set -e` (dvdtest lesson) — all counters use `$((x + 1))`.
+
+## License
+
+GPL-3. See `LICENSE` for the full text.
