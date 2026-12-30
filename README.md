@@ -89,6 +89,10 @@ block queue advertises it) and `READ_AHEAD_KB=64` to all non-rotational
 It runs before the first scan and again on every scan + right before
 the root mount, so a LUKS mapper unlocked from the menu, a drive plugged in
 later, or an inner loop/dm device all get tuned before being mounted.
+A freshly unlocked dm mapping (menu unlock, or an inner-image LUKS) gets the
+same 64 KB readahead pinned immediately by `tune_dm_dev` — dm nodes have no
+scheduler of their own and can report rotational=1 depending on the backing
+disk, so the generic non-rotational tuning would skip them.
 Tunables live in `hooks/rootfs_hook` (the hook cannot source `config.sh`
 inside initramfs) — edit there, then rebuild.
 Boot-time only by design: no userspace rule is installed, so the booted

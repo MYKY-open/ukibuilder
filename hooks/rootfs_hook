@@ -100,6 +100,27 @@ apply_io_tuning() {
         echo "rootfs_hook: I/O tuning: scheduler=$IO_SCHEDULER ($tuned queues), read_ahead=${READ_AHEAD_KB}KB"
 }
 
+# Pin the family read-ahead default on a freshly created device-mapper node
+# (e.g. after cryptsetup open). dm devices have no scheduler of their own and
+# can report rotational=1 depending on the backing disk, so apply_io_tuning's
+# rotational skip / scheduler probe would miss them - set the readahead
+# explicitly. DEVMAPPER_DIR/SYS_BLOCK_DIR are overrides for testing only.
+DEVMAPPER_DIR="${DEVMAPPER_DIR:-/dev/mapper}"
+tune_dm_dev() {   # tune_dm_dev <mapper-name>
+    local m="$1" target dm q base="${SYS_BLOCK_DIR:-/sys/block}"
+    [ -n "$m" ] || return 0
+    target=$(readlink -f "$DEVMAPPER_DIR/$m" 2>/dev/null) || return 0
+    dm=$(basename "$target")
+    [ -d "$base/$dm" ] || return 0
+    for q in "$base/$dm/queue/read_ahead_kb" "$base/$dm/bdi/read_ahead_kb"; do
+        if [ -w "$q" ]; then
+            echo "$READ_AHEAD_KB" > "$q" 2>/dev/null || true
+            return 0
+        fi
+    done
+    return 0
+}
+
 # --- SAFETY NET: RESCUE SHELL ---
 rescue_shell() {
     echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
@@ -167,6 +188,10 @@ unlock_host() {
         elif command -v mdev >/dev/null; then
             mdev -s
         fi
+
+        # fresh dm node: apply the 64 KB readahead default right away
+        tune_dm_dev "$mapper_name"
+        echo "  -> read_ahead=${READ_AHEAD_KB}KB on /dev/mapper/$mapper_name"
 
         echo "  -> Rescanning for images..."
         sleep 1
@@ -482,6 +507,7 @@ custom_mount_handler() {
                         luks_try=$((luks_try + 1))
                         if cryptsetup open $luks_args "${target_mount_source}" crypt_loop_root; then
                             target_mount_source="/dev/mapper/crypt_loop_root"
+                            tune_dm_dev crypt_loop_root
                             break
                         fi
                         echo "  Wrong passphrase ($luks_try/$LUKS_TRIES)."
