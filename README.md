@@ -84,8 +84,9 @@ Edit there; rebuild required.
 ## Runtime I/O tuning
 
 `hooks/rootfs_hook` applies `IO_SCHEDULER="mq-deadline"` (only where the
-block queue advertises it) and `READ_AHEAD_KB=64` to all `/sys/block/*`
-queues. It runs before the first scan and again on every scan + right before
+block queue advertises it) and `READ_AHEAD_KB=64` to all non-rotational
+`/sys/block/*` queues (`queue/rotational` 0; spinning disks are skipped).
+It runs before the first scan and again on every scan + right before
 the root mount, so a LUKS mapper unlocked from the menu, a drive plugged in
 later, or an inner loop/dm device all get tuned before being mounted.
 Tunables live in `hooks/rootfs_hook` (the hook cannot source `config.sh`

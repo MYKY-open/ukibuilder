@@ -57,6 +57,9 @@ fs_mount() {
 }
 
 # --- RUNTIME I/O TUNING ---
+# Family default for NON-ROTATIONAL devices only: mq-deadline + 64 KB
+# readahead. Spinning disks (queue/rotational=1) are left alone (the
+# installed distro's own rules pick bfq for them).
 # Applied to every block queue visible in /sys/block before any mounts, and
 # re-applied on every scan (so a LUKS mapper created from the menu, or a
 # drive plugged in later, gets the same treatment before it is mounted).
@@ -69,6 +72,10 @@ apply_io_tuning() {
     local dev sched scheds s ra_file tuned=0
     for dev in "$base"/*; do
         [ -d "$dev" ] || continue
+        # skip spinning disks: the family default is for flash only
+        if [ -r "$dev/queue/rotational" ] && [ "$(cat "$dev/queue/rotational" 2>/dev/null)" = "1" ]; then
+            continue
+        fi
         sched="$dev/queue/scheduler"
         if [ -r "$sched" ]; then
             scheds=$(cat "$sched" 2>/dev/null)
